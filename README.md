@@ -1,40 +1,38 @@
-# GWDOX AI
+# GWDOX AI V2
 
-Assistant interactif pour Termux : chat avec historique local, mémoire SQLite, modes code/projet/debug, gestion de fichiers confinée au dossier choisi et commandes locales explicitement autorisées. Identité visible : **GWDOX AI**.
+Assistant personnel en terminal pour Android Termux : chat persistant, mémoire SQLite, modes code/projet/debug, gestion de fichiers confinée au dossier projet et 4 slots API optionnels avec failover. Identité affichée : **GWDOX AI**.
 
 ## Installation Termux
 
 ```sh
-pkg update
-pkg install python git
+pkg update && pkg install python git
  git clone https://github.com/saskeygr-sketch/GWDOX-AI.git
 cd GWDOX-AI
 python -m pip install .
 gwdox
 ```
 
-Ou sans installation du paquet : `python -m gwdox_ai` après `python -m pip install -r requirements.txt` et `PYTHONPATH=src`.
+Une seule API configurée suffit. Tous les slots sont facultatifs; les slots vides et désactivés sont ignorés.
 
-## Configuration
+## Configuration API
 
-Dans le menu **08 API CONFIGURATION**, configurez séparément les deux services avec l'URL exacte, le modèle, le corps JSON et le chemin JSON de réponse fournis par leur documentation. GWDOX AI n'invente pas de format/endpoints. Le JSON de requête accepte les placeholders `{{messages}}`, `{{model}}` et `{{user}}`. Exemple générique à adapter :
+Dans le menu **09 CHANGE API**, sélectionnez un slot et fournissez l'URL, la clé masquée, le modèle, le corps JSON de requête et le chemin JSON du texte de réponse selon la documentation de votre API. Aucun endpoint ni schéma de requête n'est présupposé. Les placeholders pris en charge dans le JSON configuré sont `{{messages}}`, `{{model}}` et `{{user}}`; les paramètres optionnels sont fusionnés à la racine du corps JSON. `TEST ALL` sonde les slots configurés et actifs.
 
-```json
-{"messages":"{{messages}}","model":"{{model}}"}
-```
+Les clés sont saisies sans écho et ne sont jamais affichées dans la TUI ou les messages d'erreur. Le fichier `~/.config/gwdox/config.json` contient les clés et est protégé par permissions privées autant que le système le permet : ne le partagez pas.
 
-La clé est saisie sans écho, masquée dans l'écran, conservée dans `~/.config/gwdox/config.json` avec permissions privées autant que possible et jamais écrite dans les journaux. Ne publiez ni ne partagez ce fichier. Aucune API n'est appelée avant configuration.
+## Stockage et migration
 
-## Données locales et sécurité
-
-- Mémoire et conversations : `~/.config/gwdox/memory.sqlite3`.
 - Configuration : `~/.config/gwdox/config.json`.
-- Le gestionnaire de fichiers est limité au dossier projet configuré. Les créations, remplacements et renommages requièrent une confirmation; les fichiers existants ne sont pas écrasés par le Project Builder.
-- Le Terminal Assistant n'utilise aucun shell : seules quelques commandes d'information sont permises (versions Python/pip et `git status`) et nécessitent confirmation. Il ne lance jamais le code généré par l'IA.
-- DEBUG & REPAIR fournit des diagnostics et propositions; il n'applique pas de patch automatiquement.
+- Mémoire et historique SQLite : `~/.config/gwdox/memory.sqlite3`.
+- Les configurations précédentes à deux slots sont migrées automatiquement en quatre slots; la base de mémoire n'est pas touchée.
+- Export/import mémoire depuis **07 MEMORY CENTER**.
 
-La rotation essaie l'API selon la priorité et bascule notamment en cas de quota, timeout, connexion indisponible ou erreur serveur. Les erreurs d'authentification/configuration ne provoquent pas de bascule silencieuse. Les limites de quota sont mises en pause temporairement; vous pouvez les réactiver depuis les paramètres API.
+## Sécurité locale
 
-## Commandes de chat
+Le Terminal Assistant n'utilise pas de shell et limite les commandes aux versions Python/pip et `git status`, avec confirmation. Les fichiers sont confinés au dossier projet configuré. Le Project Builder ne crée pas de fichiers existants. Les installations de dépendances et l'exécution de code généré ne sont pas automatiques. Les propositions de debug ne sont pas appliquées sans contrôle.
 
-Dans AI CHAT : `/menu` revient au menu, `/clear` efface l'historique après confirmation, `/remember texte` enregistre une note explicite. Le Memory Center permet de consulter, rechercher, modifier et supprimer des notes, ainsi que désactiver la mémoire et nettoyer son contenu.
+## Tests
+
+```sh
+PYTHONPATH=src python -m unittest discover -s tests -v
+```
