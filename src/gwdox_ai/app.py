@@ -3,9 +3,7 @@ from __future__ import annotations
 
 import getpass
 import json
-import os
 import shutil
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +14,7 @@ from rich.panel import Panel
 
 from . import __version__
 from .api import APIClient, APIError, ConfigurationError
-from .config import APP_DIR, DB_PATH, load_config, save_config
+from .config import DB_PATH, load_config, save_config
 from .store import Store
 from .workspace import Workspace
 
@@ -43,6 +41,10 @@ def ask(label: str = "gwdox › ") -> str:
     return prompt.prompt(HTML(f"<ansibrightcyan>{label}</ansibrightcyan>")).strip()
 
 
+def ask_secret(label: str) -> str:
+    return prompt.prompt(HTML(f"<ansibrightcyan>{label}</ansibrightcyan>"), is_password=True)
+
+
 def confirm(message: str) -> bool:
     return ask(f"{message} [o/N] ").lower() in {"o", "oui", "y", "yes"}
 
@@ -58,7 +60,9 @@ class Application:
         console.clear()
         compact = shutil.get_terminal_size((80, 24)).columns < 55
         console.print("[bold #176BCE]GWDOX AI[/]" if compact else LOGO)
-        statuses = " | ".join(f"{a['name']}: {a.get('status', 'inconnue')}" for a in self.config["apis"])
+        statuses = " | ".join(
+            f"S{i}: {a.get('status', 'EMPTY')}" for i, a in enumerate(self.config["apis"], 1)
+        )
         console.print(Panel(
             f"[bold white]{title}[/]  [dim]v{__version__}[/]\n"
             f"[cyan]Mémoire[/] {'ON' if self.config.get('memory_enabled') else 'OFF'}  "
@@ -167,51 +171,135 @@ class Application:
                 console.print(f"[cyan]#{ident} [{category}][/cyan] {value} [dim]{created}[/]")
             ask("Entrée pour continuer… ")
 
+    def _slot_status(self, api: dict[str, Any], index: int) -> str:
+        if not api.get("url") or not api.get("payload_template"):
+            return "EMPTY"
+        if api.get("status") == "QUOTA EXHAUSTED" or float(api.get("cooldown_until", 0)) > __import__("time").time():
+            return "QUOTA EXHAUSTED"
+        if not api.get("enabled", True):
+            return "DISABLED"
+        if api.get("primary"):
+            return "ACTIVE / PRIMARY"
+        return api.get("status") or "CONFIGURED"
+
+    def _render_slots(self) -> None:
+        for index, api in enumerate(self.config["apis"], 1):
+            label = api.get("provider_label") or api.get("name") or f"API SLOT {index}"
+            console.print(f"[cyan][{index}] API SLOT {index}[/] — {label} — {self._slot_status(api, index)} — modèle: {api.get('model') or '—'}")
+
+    def _configure_slot(self, index: int) -> None:
+        original = dict(self.config["apis"][index])
+        slot = dict(original)
+        self.banner(f"CHANGE API · API SLOT {index + 1}")
+        console.print("[dim]Entrée conserve la valeur actuelle. Saisie de clé masquée.[/]")
+        slot["name"] = f"API SLOT {index + 1}"
+        slot["provider_label"] = ask(f"Provider label [{slot.get('provider_label', '')}]: ") or slot.get("provider_label", "")
+        slot["url"] = ask(f"API base URL [{slot.get('url', '')}]: ") or slot.get("url", "")
+        new_key = ask_secret("API key [vide = conserver]: ")
+        if new_key:
+            slot["key"] = new_key
+        slot["model"] = ask(f"AI model [{slot.get('model', '')}]: ") or slot.get("model", "")
+        raw_params = ask("Optional parameters JSON [vide = conserver]: ")
+        if raw_params:
+            try:
+                parsed = json.loads(raw_params)
+                if not isinstance(parsed, dict):
+                    raise ValueError("Les paramètres optionnels doivent être un objet JSON.")
+                slot["optional_parameters"] = parsed
+            except (json.JSONDecodeError, ValueError) as exc:
+                console.print(f"[red]Paramètres invalides : {exc}[/]")
+                return
+        # Keep the existing request contract; user-provided request template is not inferred.
+        if not slot.get("payload_template"):
+            raw_template = ask('Request JSON template (required; placeholders {{messages}}, {{model}}, {{user}}): ')
+            try:
+                parsed = json.loads(raw_template)
+                if not isinstance(parsed, dict):
+                    raise ValueError("Le modèle de requête doit être un objet JSON.")
+                slot["payload_template"] = parsed
+            except (json.JSONDecodeError, ValueError) as exc:
+                console.print(f"[red]Modèle invalide : {exc}[/]")
+                return
+        path = ask(f"Response JSON path [{slot.get('response_path', '')}]: ")
+        if path:
+            slot["response_path"] = path
+        timeout = ask(f"Timeout seconds [{slot.get('timeout', 30)}]: ")
+        if timeout:
+            try:
+                slot["timeout"] = max(1, int(timeout))
+            except ValueError:
+                console.print("[red]Timeout invalide.[/]")
+                return
+        enabled_answer = ask(f"Enable? [Y/n] [{'Y' if slot.get('enabled', bool(slot.get('url'))) else 'n'}]: ").lower()
+        slot["enabled"] = enabled_answer not in {"n", "no", "non"} if enabled_answer else bool(slot.get("enabled", bool(slot.get("url"))))
+        primary_answer = ask(f"Set as primary? [y/N] [{'Y' if slot.get('primary') else 'n'}]: ").lower()
+        if primary_answer in {"y", "yes", "o", "oui"}:
+            slot["primary"] = True
+        action = ask("[S] SAVE  [T] TEST CONNECTION  [C] CANCEL: ").lower()
+        if action in {"c", "cancel", ""}:
+            return
+        if action == "t":
+            self.config["apis"][index] = slot
+            try:
+                result = self.api.test_slot(index)
+                console.print(Panel(result, title="[green]TEST CONNECTION OK[/]", border_style="#174B82"))
+                slot["status"] = "CONFIGURED"
+            except APIError as exc:
+                # Do not echo request/response data or secrets.
+                console.print(f"[yellow]Test échoué : {exc}[/]")
+            self.config["apis"][index] = original
+            action = ask("[S] SAVE  [C] CANCEL: ").lower()
+            if action != "s":
+                return
+        elif action != "s":
+            console.print("[yellow]Action annulée.[/]")
+            return
+        slot["cooldown_until"] = 0
+        slot["status"] = "CONFIGURED" if slot.get("url") and slot.get("payload_template") else "EMPTY"
+        if slot.get("primary"):
+            for i, other in enumerate(self.config["apis"]):
+                other["primary"] = i == index
+        self.config["apis"][index] = slot
+        save_config(self.config)
+        # APIClient holds the same config object: updates are live without restart.
+        console.print("[green]Configuration enregistrée et appliquée immédiatement.[/]")
+
     def api_manager(self) -> None:
         while True:
-            self.banner("API CONFIGURATION")
-            for i, api in enumerate(self.config["apis"], 1):
-                console.print(f"[{i}] {api['name']} — {api.get('status')} — priorité {api.get('priority')}")
-            console.print("[C] Configurer [T] Tester [P] Priorités [R] Réactiver statuts [00] Retour")
-            choice = ask().lower()
+            self.banner("CHANGE API / API MANAGER")
+            self._render_slots()
+            console.print("[01–04] Ouvrir un slot  [T] TEST ALL  [P] Priorités  [A] APPLY CHANGES  [00] Retour")
+            choice = ask("CHANGE API › ").lower()
             if choice in {"0", "00"}:
                 return
-            if choice == "c":
-                idx = ask("Profil (1 ou 2): ")
-                if idx not in {"1", "2"}:
-                    continue
-                api = self.config["apis"][int(idx) - 1]
-                api["url"] = ask("URL exacte de l'API: ")
-                api["model"] = ask("Modèle (facultatif): ")
-                api["key"] = getpass.getpass("Clé (saisie masquée): ")
-                timeout = ask("Timeout secondes [30]: ")
-                api["timeout"] = max(1, int(timeout or "30"))
-                raw = ask('Corps JSON (placeholders {{messages}}, {{model}}, {{user}}): ')
-                try:
-                    api["payload_template"] = json.loads(raw)
-                except json.JSONDecodeError:
-                    console.print("[red]JSON invalide; rien enregistré.[/]")
-                    continue
-                api["response_path"] = ask("Chemin JSON vers la réponse texte (ex: data.text): ")
-                api["cooldown_until"], api["status"] = 0, "configurée"
-                save_config(self.config)
-            elif choice == "p":
-                for api in self.config["apis"]:
-                    raw = ask(f"Priorité {api['name']} (petit nombre = prioritaire): ")
-                    if raw.isdigit():
-                        api["priority"] = int(raw)
-                save_config(self.config)
-            elif choice == "r":
-                for api in self.config["apis"]:
-                    api["cooldown_until"], api["status"] = 0, "à tester"
-                save_config(self.config)
+            if choice in {"1", "2", "3", "4"}:
+                self._configure_slot(int(choice) - 1)
             elif choice == "t":
-                idx = ask("Profil à tester (1 ou 2): ")
-                if idx in {"1", "2"}:
-                    try:
-                        console.print(self.api.ask("Réponds uniquement : test OK"))
-                    except APIError as exc:
-                        console.print(f"[yellow]{exc}[/]")
+                results = self.api.test_all()
+                if not results:
+                    console.print("[yellow]Aucun slot configuré et activé à tester.[/]")
+                for name, ok, message in results:
+                    console.print(f"{'[green]OK[/]' if ok else '[yellow]FAIL[/]'} {name}: {message}")
+                ask("Entrée pour continuer… ")
+            elif choice == "p":
+                for index, api in enumerate(sorted(self.config["apis"], key=lambda item: int(item.get("priority", 99))), 1):
+                    console.print(f"{index}. {api.get('provider_label') or api['name']} (slot {self.config['apis'].index(api) + 1})")
+                raw = ask("Nouvel ordre des slots, ex. 2,1,3,4: ")
+                try:
+                    order = [int(item.strip()) for item in raw.split(",")]
+                    if sorted(order) != [1, 2, 3, 4]:
+                        raise ValueError
+                    for priority, slot_no in enumerate(order, 1):
+                        self.config["apis"][slot_no - 1]["priority"] = priority
+                    if confirm("Définir le premier slot de l'ordre comme API primaire ?"):
+                        for i, api in enumerate(self.config["apis"]):
+                            api["primary"] = i == order[0] - 1
+                except ValueError:
+                    console.print("[red]Ordre invalide.[/]")
+            elif choice == "a":
+                save_config(self.config)
+                console.print("[green]Changements appliqués immédiatement.[/]")
+                ask("Entrée pour continuer… ")
 
     def file_manager(self) -> None:
         while True:
@@ -302,12 +390,12 @@ class Application:
     def run(self) -> None:
         while True:
             self.banner("MENU PRINCIPAL")
-            console.print("[01] AI CHAT          [02] CODE ASSISTANT\n[03] PROJECT BUILDER  [04] TERMINAL ASSISTANT\n[05] DEBUG & REPAIR    [06] FILE MANAGER\n[07] MEMORY CENTER     [08] API CONFIGURATION\n[09] SETTINGS          [00] EXIT", style="#7DBBFF")
+            console.print("[01] AI CHAT          [02] CODE ASSISTANT\n[03] PROJECT BUILDER  [04] TERMINAL ASSISTANT\n[05] DEBUG & REPAIR    [06] FILE MANAGER\n[07] MEMORY CENTER     [08] SETTINGS\n[09] CHANGE API        [00] EXIT", style="#7DBBFF")
             choice = ask("gwdox / choix › ")
             handlers = {"1": lambda: self.chat("AI CHAT"), "2": lambda: self.chat("CODE ASSISTANT"),
                         "3": lambda: self.chat("PROJECT BUILDER"), "4": self.terminal,
                         "5": lambda: self.chat("DEBUG & REPAIR"), "6": self.file_manager,
-                        "7": self.memory_center, "8": self.api_manager, "9": self.settings}
+                        "7": self.memory_center, "8": self.settings, "9": self.api_manager}
             if choice in {"0", "00", "exit", "quit"}:
                 return
             handler = handlers.get(choice)
